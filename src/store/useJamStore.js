@@ -50,7 +50,7 @@ export const useJamStore = create((set, get) => {
           roomCode: res.code,
           role: 'host',
           isHost: true,
-          isConnected: true,
+          isConnected: jamService.isConnected,
           isConnecting: false,
           errorMsg: null
         });
@@ -77,7 +77,7 @@ export const useJamStore = create((set, get) => {
           roomCode: res.code,
           role: 'guest',
           isHost: false,
-          isConnected: true,
+          isConnected: jamService.isConnected,
           isConnecting: false,
           errorMsg: null
         });

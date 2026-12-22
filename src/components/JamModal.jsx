@@ -14,6 +14,7 @@ export const JamModal = () => {
     isInJam,
     roomCode,
     isHost,
+    isConnected,
     isConnecting,
     participants,
     allowGuestControl,
@@ -302,7 +303,13 @@ export const JamModal = () => {
               <div className="flex flex-col gap-2">
                 <span className="text-[11px] font-extrabold uppercase tracking-wider text-white/50 flex items-center justify-between">
                   <span>Connected Listeners ({participants.length})</span>
-                  <span className="text-emerald-400 font-bold lowercase">● synchronized</span>
+                  {!isConnected ? (
+                    <span className="text-red-400 font-bold lowercase">● reconnecting...</span>
+                  ) : participants.length > 1 ? (
+                    <span className="text-emerald-400 font-bold lowercase">● synchronized</span>
+                  ) : (
+                    <span className="text-amber-300 font-bold lowercase">● waiting for friends</span>
+                  )}
                 </span>
                 <div className="max-h-36 overflow-y-auto flex flex-col gap-1.5 pr-1 no-scrollbar">
                   {participants.map((p, idx) => (

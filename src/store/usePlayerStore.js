@@ -6,6 +6,8 @@ import { syncMediaSession, updateMediaPosition } from '../services/mediaSession'
 import { jamService } from '../services/jamService';
 
 let isApplyingRemoteJamSync = false;
+let lastLocalControlAt = 0;
+let lastRemoteSyncAt = 0;
 let activeExpansionToken = 0;
 let activeExpansionPromise = null;
 
@@ -25,6 +27,7 @@ export const usePlayerStore = create(
 
         if (command === 'APPLY_SYNC_STATE') {
           isApplyingRemoteJamSync = true;
+          lastRemoteSyncAt = Date.now();
           try {
             const { currentTrack, isPlaying, currentTime, queue } = data;
             const targetTime = currentTime || 0;
@@ -40,22 +43,25 @@ export const usePlayerStore = create(
                 audioEngine.currentVideoId = currentTrack.id;
                 if (isPlaying) {
                   audioEngine.resume(true);
-                  if (Math.abs(get().currentTime - targetTime) > 5.0) {
+                  if (Math.abs(get().currentTime - targetTime) > 3.5) {
                     audioEngine.seek(targetTime);
                   }
                 } else {
                   audioEngine.pause();
-                  if (Math.abs(get().currentTime - targetTime) > 5.0) {
+                  if (Math.abs(get().currentTime - targetTime) > 3.5) {
                     audioEngine.seek(targetTime);
                   }
                 }
-                set({ currentTrack, isPlaying, currentTime: targetTime, isLoading: false });
+                set({ currentTrack, isPlaying: Boolean(isPlaying), currentTime: targetTime, isLoading: false });
               } else {
                 get().playTrack(currentTrack, queue || [currentTrack], targetTime);
                 if (!isPlaying) {
+                  audioEngine.pause();
+                  set({ isPlaying: false, isLoading: false, currentTime: targetTime });
                   setTimeout(() => {
-                    audioEngine.pause();
-                    set({ isPlaying: false, currentTime: targetTime });
+                    if (!get().isPlaying) {
+                      audioEngine.pause();
+                    }
                   }, 350);
                 }
               }
@@ -67,14 +73,60 @@ export const usePlayerStore = create(
         }
 
         if (command === 'APPLY_HEARTBEAT') {
-          const { trackId, isPlaying: hostPlaying, currentTime: hostTime } = data;
-          const { currentTrack, isPlaying: localPlaying } = get();
-          if (!trackId || !currentTrack) return;
+          const { trackId, currentTrack: hostTrack, isPlaying: hostPlaying, currentTime: hostTime } = data;
+          const resolvedTrackId = hostTrack?.id || trackId;
+          if (!resolvedTrackId) return;
 
-          // ⚡ Smooth Drift Sync: ONLY sync position when BOTH devices are actively playing the same song
-          if (hostPlaying && localPlaying && trackId === currentTrack.id) {
+          // Grace window so a guest's own tap isn't reverted before the host receives it
+          if (Date.now() - lastLocalControlAt < 3500) return;
+
+          const { currentTrack, isPlaying: localPlaying } = get();
+          const targetTime = hostTime || 0;
+
+          // 1. Self-heal track mismatch (if a TRACK_CHANGE packet was missed while offline/locked)
+          if (!currentTrack || currentTrack.id !== resolvedTrackId) {
+            if (hostTrack && hostTrack.id) {
+              isApplyingRemoteJamSync = true;
+              lastRemoteSyncAt = Date.now();
+              try {
+                get().playTrack(hostTrack, get().queue.length > 0 ? get().queue : [hostTrack], targetTime);
+                if (!hostPlaying) {
+                  audioEngine.pause();
+                  set({ isPlaying: false, isLoading: false, currentTime: targetTime });
+                }
+              } finally {
+                isApplyingRemoteJamSync = false;
+              }
+            }
+            return;
+          }
+
+          // 2. Self-heal play/pause mismatch
+          if (Boolean(hostPlaying) !== Boolean(localPlaying)) {
+            isApplyingRemoteJamSync = true;
+            lastRemoteSyncAt = Date.now();
+            try {
+              if (hostPlaying) {
+                audioEngine.currentVideoId = resolvedTrackId;
+                audioEngine.resume(true);
+                const localTime = audioEngine.getCurrentTime() || get().currentTime || 0;
+                if (Math.abs(localTime - targetTime) > 2.5) {
+                  audioEngine.seek(targetTime);
+                }
+                set({ isPlaying: true, currentTime: targetTime });
+              } else {
+                audioEngine.pause();
+                set({ isPlaying: false, currentTime: targetTime });
+              }
+            } finally {
+              isApplyingRemoteJamSync = false;
+            }
+            return;
+          }
+
+          // 3. Smooth position drift sync when both are playing the same song
+          if (hostPlaying && localPlaying) {
             const localTime = audioEngine.getCurrentTime() || get().currentTime || 0;
-            // 2.5s tolerance: tight enough so listeners are beat-matched, avoiding micro-seeks
             if (hostTime !== undefined && Math.abs(localTime - hostTime) > 2.5) {
               audioEngine.seek(hostTime);
               set({ currentTime: hostTime });
@@ -85,6 +137,7 @@ export const usePlayerStore = create(
 
         if (command === 'REMOTE_PLAY') {
           isApplyingRemoteJamSync = true;
+          lastRemoteSyncAt = Date.now();
           try {
             const currentTrack = get().currentTrack;
             const targetTrack = data.track || currentTrack;
@@ -120,6 +173,7 @@ export const usePlayerStore = create(
 
         if (command === 'REMOTE_PAUSE') {
           isApplyingRemoteJamSync = true;
+          lastRemoteSyncAt = Date.now();
           try {
             // ⚡ Zero-Latency Instant Pause on all devices
             audioEngine.pause();
@@ -135,6 +189,7 @@ export const usePlayerStore = create(
 
         if (command === 'REMOTE_SEEK') {
           isApplyingRemoteJamSync = true;
+          lastRemoteSyncAt = Date.now();
           try {
             audioEngine.seek(data.currentTime);
             set({ currentTime: data.currentTime });
@@ -146,6 +201,7 @@ export const usePlayerStore = create(
 
         if (command === 'REMOTE_TRACK_CHANGE') {
           isApplyingRemoteJamSync = true;
+          lastRemoteSyncAt = Date.now();
           try {
             if (data.track) {
               get().playTrack(data.track, data.queue || get().queue, data.startSeconds || 0);
@@ -353,6 +409,7 @@ export const usePlayerStore = create(
 
           // Broadcast to Jam if active
           if (!isApplyingRemoteJamSync && jamService.roomCode && (jamService.role === 'host' || jamService.allowGuestControl)) {
+            lastLocalControlAt = Date.now();
             jamService.broadcastTrackChange(track, queue, startSeconds);
           }
 
@@ -464,6 +521,7 @@ export const usePlayerStore = create(
           audioEngine.pause();
           set({ isPlaying: false, isLoading: false, currentTime });
           if (!isApplyingRemoteJamSync && jamService.roomCode && (jamService.role === 'host' || jamService.allowGuestControl)) {
+            lastLocalControlAt = Date.now();
             jamService.broadcastPause(currentTime, currentTrack);
           }
         },
@@ -490,6 +548,7 @@ export const usePlayerStore = create(
             onSeek: (s) => get().seek(s),
           });
           if (!isApplyingRemoteJamSync && jamService.roomCode && (jamService.role === 'host' || jamService.allowGuestControl)) {
+            lastLocalControlAt = Date.now();
             jamService.broadcastPlay(currentTime, currentTrack);
           }
         },
@@ -509,6 +568,7 @@ export const usePlayerStore = create(
           audioEngine.seek(seconds);
           set({ currentTime: seconds });
           if (!isApplyingRemoteJamSync && jamService.roomCode && (jamService.role === 'host' || jamService.allowGuestControl)) {
+            lastLocalControlAt = Date.now();
             jamService.broadcastSeek(seconds);
           }
         },

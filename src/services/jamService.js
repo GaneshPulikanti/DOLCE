@@ -3,10 +3,45 @@ import mqtt from 'mqtt';
 /**
  * DOLCE Jam Service (Spotify Jam-style Real-Time Co-Listening Engine)
  * Synchronizes playback, queue, and seeking across multiple devices in real-time over WebSocket MQTT.
- * Ultra-low latency (<50ms), zero-server setup, works seamlessly across cellular data and Wi-Fi.
+ * Uses per-session instanceIds to avoid stale sequence drops across reloads/rejoins or multi-tab testing,
+ * QoS 1 for control commands, and lightweight self-healing heartbeats.
  */
 
 const PRIMARY_BROKER = 'wss://broker.emqx.io:8084/mqtt';
+const CRITICAL_TYPES = new Set([
+  'JOIN',
+  'LEAVE',
+  'SYNC_FULL_STATE',
+  'PARTICIPANTS_UPDATE',
+  'PLAY',
+  'PAUSE',
+  'SEEK',
+  'TRACK_CHANGE',
+  'QUEUE_UPDATE',
+  'CONTROL_SETTING',
+  'USER_UPDATE',
+]);
+
+function randomTag(len = 6) {
+  return Math.random().toString(36).substring(2, 2 + len);
+}
+
+function compactTrack(track) {
+  if (!track || !track.id) return null;
+  return {
+    id: track.id,
+    title: track.title || '',
+    artistName: track.artistName || '',
+    artworkUrl: track.artworkUrl || '',
+    duration: track.duration || '3:30',
+    ...(track.durationMs ? { durationMs: track.durationMs } : {}),
+  };
+}
+
+function compactQueue(queue) {
+  if (!Array.isArray(queue)) return [];
+  return queue.slice(0, 50).map(compactTrack).filter(Boolean);
+}
 
 class JamService {
   constructor() {
@@ -14,18 +49,39 @@ class JamService {
     this.roomCode = null;
     this.role = null; // 'host' | 'guest'
     this.deviceId = this.getOrCreateDeviceId();
+    // Unique per page load / session so reloading or testing in 2 tabs never collides or drops seq=1
+    this.instanceId = `${this.deviceId}_${randomTag(6)}`;
     this.userName = this.getOrCreateUserName();
     this.participants = [];
     this.allowGuestControl = true;
     this.heartbeatTimer = null;
+    this.heartbeatStateGetter = null;
     this.isConnecting = false;
     this.isConnected = false;
     this.messageSeq = 0;
     this.lastProcessedSeqBySender = new Map();
+    this.lastStateChangeAt = 0;
 
     // Callbacks
     this.onStateChangeCallback = null;
     this.onSyncCommandCallback = null;
+
+    this.bindNetworkWakeListeners();
+  }
+
+  bindNetworkWakeListeners() {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
+    const ensureConnected = () => {
+      if (!this.roomCode || this.isConnected || !this.client) return;
+      try {
+        console.log('🔄 [JamService] Network/tab resumed — reconnecting Jam socket');
+        this.client.reconnect();
+      } catch (_) {}
+    };
+    window.addEventListener('online', ensureConnected);
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) ensureConnected();
+    });
   }
 
   saveSession(code, role) {
@@ -36,7 +92,7 @@ class JamService {
         role,
         userName: this.userName,
         isHost: role === 'host',
-        savedAt: Date.now()
+        savedAt: Date.now(),
       }));
     } catch (_) {}
   }
@@ -65,36 +121,34 @@ class JamService {
     console.log(`🛸 [JamService] Auto-restoring persistent Jam session: ${saved.code} (${saved.role})`);
     this.roomCode = saved.code;
     this.role = saved.role;
+    this.instanceId = `${this.deviceId}_${randomTag(6)}`;
+    this.messageSeq = 0;
+    this.lastProcessedSeqBySender.clear();
+    this.heartbeatStateGetter = typeof getStateCallback === 'function' ? getStateCallback : null;
     this.participants = [{
       deviceId: this.deviceId,
       name: saved.isHost ? `${this.userName} (Host)` : this.userName,
       role: saved.role,
       isHost: saved.isHost,
-      joinedAt: saved.savedAt || Date.now()
+      isMe: true,
+      joinedAt: saved.savedAt || Date.now(),
     }];
 
     this.connectClient(saved.code, () => {
       if (saved.role === 'host') {
         this.startHostHeartbeat(getStateCallback);
-      } else {
-        this.publishMessage({
-          type: 'JOIN',
-          deviceId: this.deviceId,
-          name: this.userName,
-          isReconnecting: true,
-          timestamp: Date.now()
-        });
       }
+      // Note: connectClient's on('connect') already announces JOIN for guests and SYNC_FULL_STATE for hosts
     });
   }
 
   getOrCreateDeviceId() {
     if (typeof localStorage === 'undefined') {
-      return `dev_${Math.random().toString(36).substring(2, 9)}`;
+      return `dev_${randomTag(7)}`;
     }
     let id = localStorage.getItem('DOLCE_JAM_DEVICE_ID');
     if (!id) {
-      id = `dev_${Math.random().toString(36).substring(2, 9)}`;
+      id = `dev_${randomTag(7)}`;
       localStorage.setItem('DOLCE_JAM_DEVICE_ID', id);
     }
     return id;
@@ -120,18 +174,74 @@ class JamService {
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('DOLCE_JAM_USER_NAME', this.userName);
     }
+    this.participants = this.participants.map((p) =>
+      p.deviceId === this.deviceId
+        ? { ...p, name: this.role === 'host' ? `${this.userName} (Host)` : this.userName }
+        : p
+    );
     if (this.isConnected && this.roomCode) {
       this.publishMessage({
         type: 'USER_UPDATE',
         deviceId: this.deviceId,
         name: this.userName,
-        role: this.role
+        role: this.role,
       });
     }
+    this.notifyState();
   }
 
   getTopic(code) {
     return `dolce/jam/v1/${code.toUpperCase()}`;
+  }
+
+  normalizeParticipants(list) {
+    if (!Array.isArray(list)) return this.participants;
+    const byKey = new Map();
+    for (const p of list) {
+      if (!p) continue;
+      // Key by instanceId if present (supports 2 tabs on same browser), else deviceId
+      const key = p.instanceId || p.deviceId;
+      if (!key) continue;
+      byKey.set(key, {
+        ...p,
+        isHost: Boolean(p.isHost || p.role === 'host'),
+        isMe: p.instanceId ? p.instanceId === this.instanceId : p.deviceId === this.deviceId,
+      });
+    }
+    // Always keep ourselves present
+    if (!byKey.has(this.instanceId) && !byKey.has(this.deviceId)) {
+      byKey.set(this.instanceId, {
+        deviceId: this.deviceId,
+        instanceId: this.instanceId,
+        name: this.role === 'host' ? `${this.userName} (Host)` : this.userName,
+        role: this.role,
+        isHost: this.role === 'host',
+        isMe: true,
+        joinedAt: Date.now(),
+      });
+    }
+    return Array.from(byKey.values());
+  }
+
+  getLivePlaybackSnapshot() {
+    const state = (typeof this.heartbeatStateGetter === 'function' ? this.heartbeatStateGetter() : null)
+      || (this.onSyncCommandCallback ? this.onSyncCommandCallback('GET_CURRENT_STATE') : null)
+      || {};
+
+    let currentPos = 0;
+    if (typeof window !== 'undefined' && window.audioEngine && typeof window.audioEngine.getCurrentTime === 'function') {
+      currentPos = window.audioEngine.getCurrentTime() || 0;
+    }
+    if (!currentPos && state.currentTime) {
+      currentPos = state.currentTime;
+    }
+
+    return {
+      currentTrack: compactTrack(state.currentTrack),
+      isPlaying: Boolean(state.isPlaying),
+      currentTime: currentPos || 0,
+      queue: compactQueue(state.queue),
+    };
   }
 
   /**
@@ -144,18 +254,20 @@ class JamService {
       this.client = null;
     }
 
-    console.log(`🛸 [JamService] Connecting to unified broker: ${PRIMARY_BROKER} for room ${roomCode}`);
+    console.log(`🛸 [JamService] Connecting to unified broker: ${PRIMARY_BROKER} for room ${roomCode} (instance=${this.instanceId})`);
 
     this.isConnecting = true;
     this.notifyState();
 
+    let settled = false;
+
     try {
       this.client = mqtt.connect(PRIMARY_BROKER, {
-        clientId: `dolce_${this.deviceId}_${Math.random().toString(16).substring(2, 6)}`,
+        clientId: `dolce_${this.instanceId}`,
         clean: true,
         connectTimeout: 10000,
         reconnectPeriod: 2000,
-        keepalive: 30,
+        keepalive: 25,
       });
 
       this.client.on('connect', () => {
@@ -164,36 +276,42 @@ class JamService {
         this.isConnecting = false;
 
         const topic = this.getTopic(roomCode);
-        this.client.subscribe(topic, { qos: 0 }, (err) => {
+        this.client.subscribe(topic, { qos: 1 }, (err) => {
           if (err) {
             console.error('Failed to subscribe:', err);
-            if (onError) onError(err);
-          } else {
-            if (onConnectSuccess) onConnectSuccess();
-
-            // Reconnection state synchronization
-            if (this.role === 'guest') {
-              this.publishMessage({
-                type: 'JOIN',
-                deviceId: this.deviceId,
-                name: this.userName,
-                isReconnecting: true,
-                timestamp: Date.now()
-              });
-            } else if (this.role === 'host' && this.onSyncCommandCallback) {
-              const currentState = this.onSyncCommandCallback('GET_CURRENT_STATE');
-              if (currentState && currentState.currentTrack) {
-                this.publishMessage({
-                  type: 'SYNC_FULL_STATE',
-                  currentTrack: currentState.currentTrack,
-                  isPlaying: currentState.isPlaying,
-                  currentTime: currentState.currentTime || 0,
-                  queue: currentState.queue || [],
-                  allowGuestControl: this.allowGuestControl,
-                  hostTimestamp: Date.now(),
-                });
-              }
+            if (!settled && onError) {
+              settled = true;
+              onError(err);
             }
+            return;
+          }
+
+          if (!settled && onConnectSuccess) {
+            settled = true;
+            onConnectSuccess();
+          }
+
+          // Reconnection/join state synchronization
+          if (this.role === 'guest') {
+            this.publishMessage({
+              type: 'JOIN',
+              deviceId: this.deviceId,
+              instanceId: this.instanceId,
+              name: this.userName,
+              timestamp: Date.now(),
+            });
+          } else if (this.role === 'host') {
+            const snap = this.getLivePlaybackSnapshot();
+            this.publishMessage({
+              type: 'SYNC_FULL_STATE',
+              currentTrack: snap.currentTrack,
+              isPlaying: snap.isPlaying,
+              currentTime: snap.currentTime,
+              queue: snap.queue,
+              allowGuestControl: this.allowGuestControl,
+              participants: this.participants,
+              stateVersion: this.lastStateChangeAt || Date.now(),
+            });
           }
         });
         this.notifyState();
@@ -212,27 +330,36 @@ class JamService {
         console.warn('Jam MQTT Error:', err);
         this.isConnecting = false;
         this.notifyState();
-        if (onError) onError(err);
+        if (!settled && onError) {
+          settled = true;
+          onError(err);
+        }
+      });
+
+      this.client.on('offline', () => {
+        this.isConnected = false;
+        this.notifyState();
       });
 
       this.client.on('close', () => {
         this.isConnected = false;
         this.notifyState();
       });
-
     } catch (err) {
       this.isConnecting = false;
       this.notifyState();
-      if (onError) onError(err);
+      if (!settled && onError) {
+        settled = true;
+        onError(err);
+      }
     }
   }
 
   /**
    * Start a new Jam Session as Host
    */
-  createSession(initialState = {}) {
+  createSession(getStateCallback) {
     return new Promise((resolve, reject) => {
-      // Generate clean 4-character code (avoid confusing 0/O, 1/I)
       const chars = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
       let code = '';
       for (let i = 0; i < 4; i++) {
@@ -241,24 +368,33 @@ class JamService {
 
       this.roomCode = code;
       this.role = 'host';
+      this.instanceId = `${this.deviceId}_${randomTag(6)}`;
       this.messageSeq = 0;
       this.lastProcessedSeqBySender.clear();
+      this.lastStateChangeAt = Date.now();
+      this.heartbeatStateGetter = typeof getStateCallback === 'function' ? getStateCallback : null;
       this.participants = [{
         deviceId: this.deviceId,
+        instanceId: this.instanceId,
         name: `${this.userName} (Host)`,
         role: 'host',
         isHost: true,
-        joinedAt: Date.now()
+        isMe: true,
+        joinedAt: Date.now(),
       }];
 
       this.saveSession(code, 'host');
 
-      this.connectClient(code, () => {
-        this.startHostHeartbeat(initialState);
-        resolve({ code, role: 'host' });
-      }, (err) => {
-        reject(err);
-      });
+      this.connectClient(
+        code,
+        () => {
+          this.startHostHeartbeat(getStateCallback);
+          resolve({ code, role: 'host' });
+        },
+        (err) => {
+          reject(err);
+        }
+      );
     });
   }
 
@@ -275,31 +411,33 @@ class JamService {
       const normalizedCode = code.trim().toUpperCase();
       this.roomCode = normalizedCode;
       this.role = 'guest';
+      this.instanceId = `${this.deviceId}_${randomTag(6)}`;
       this.messageSeq = 0;
       this.lastProcessedSeqBySender.clear();
+      this.heartbeatStateGetter = null;
+      this.stopHostHeartbeat();
       this.participants = [{
         deviceId: this.deviceId,
+        instanceId: this.instanceId,
         name: this.userName,
         role: 'guest',
         isHost: false,
-        joinedAt: Date.now()
+        isMe: true,
+        joinedAt: Date.now(),
       }];
 
       this.saveSession(normalizedCode, 'guest');
 
-      this.connectClient(normalizedCode, () => {
-        // Send JOIN announcement to host
-        this.publishMessage({
-          type: 'JOIN',
-          deviceId: this.deviceId,
-          name: this.userName,
-          timestamp: Date.now()
-        });
-
-        resolve({ code: normalizedCode, role: 'guest' });
-      }, (err) => {
-        reject(err);
-      });
+      this.connectClient(
+        normalizedCode,
+        () => {
+          // JOIN is sent automatically inside connectClient's subscribe callback
+          resolve({ code: normalizedCode, role: 'guest' });
+        },
+        (err) => {
+          reject(err);
+        }
+      );
     });
   }
 
@@ -312,7 +450,8 @@ class JamService {
       this.publishMessage({
         type: 'LEAVE',
         deviceId: this.deviceId,
-        name: this.userName
+        instanceId: this.instanceId,
+        name: this.userName,
       });
     }
 
@@ -326,10 +465,12 @@ class JamService {
     this.roomCode = null;
     this.role = null;
     this.participants = [];
+    this.heartbeatStateGetter = null;
     this.isConnected = false;
     this.isConnecting = false;
     this.messageSeq = 0;
     this.lastProcessedSeqBySender.clear();
+    this.lastStateChangeAt = 0;
     this.notifyState();
   }
 
@@ -340,40 +481,38 @@ class JamService {
     const enriched = {
       ...msg,
       seq: this.messageSeq,
-      senderId: this.deviceId,
+      senderId: this.instanceId,
+      deviceId: msg.deviceId || this.deviceId,
       senderName: this.userName,
-      sentAt: Date.now()
+      sentAt: Date.now(),
     };
+    const qos = CRITICAL_TYPES.has(msg.type) ? 1 : 0;
     try {
-      this.client.publish(topic, JSON.stringify(enriched), { qos: 0 });
+      this.client.publish(topic, JSON.stringify(enriched), { qos });
     } catch (e) {
       console.warn('Jam publish error:', e);
     }
   }
 
   startHostHeartbeat(getStateCallback) {
+    if (typeof getStateCallback === 'function') {
+      this.heartbeatStateGetter = getStateCallback;
+    }
     this.stopHostHeartbeat();
     this.heartbeatTimer = setInterval(() => {
       if (this.role !== 'host' || !this.isConnected) return;
-      const state = typeof getStateCallback === 'function' ? getStateCallback() : {};
-
-      // Get real-time audio position directly from audioEngine if available
-      let currentPos = 0;
-      if (typeof window !== 'undefined' && window.audioEngine && typeof window.audioEngine.getCurrentTime === 'function') {
-        currentPos = window.audioEngine.getCurrentTime();
-      }
-      if (!currentPos && state.currentTime) {
-        currentPos = state.currentTime;
-      }
+      const snap = this.getLivePlaybackSnapshot();
 
       this.publishMessage({
         type: 'HEARTBEAT',
-        trackId: state.currentTrack?.id || null,
-        isPlaying: state.isPlaying || false,
-        currentTime: currentPos || 0,
-        participants: this.participants, // Keep all connected devices synchronized with full member list
+        trackId: snap.currentTrack?.id || null,
+        currentTrack: snap.currentTrack,
+        isPlaying: snap.isPlaying,
+        currentTime: snap.currentTime,
+        stateVersion: this.lastStateChangeAt,
+        participants: this.participants,
       });
-    }, 4000);
+    }, 3500);
   }
 
   stopHostHeartbeat() {
@@ -389,10 +528,10 @@ class JamService {
   handleIncomingMessage(msg) {
     if (!msg || !msg.type) return;
 
-    // Discard our own messages
-    if (msg.senderId === this.deviceId) return;
+    // Discard ONLY messages from THIS exact loaded instance (allows 2 browser tabs to sync cleanly!)
+    if (msg.senderId === this.instanceId) return;
 
-    // Per-sender monotonic sequencing: drop duplicate or out-of-order packets from the SAME sender
+    // Per-instance monotonic sequencing: safe across reloads, restarts, and rejoins
     if (msg.senderId && msg.seq) {
       const lastSeq = this.lastProcessedSeqBySender.get(msg.senderId) || 0;
       if (msg.seq <= lastSeq) {
@@ -403,58 +542,53 @@ class JamService {
 
     switch (msg.type) {
       case 'JOIN': {
-        // Add to participants if not already present
-        if (!this.participants.some(p => p.deviceId === msg.deviceId)) {
-          this.participants = [...this.participants, {
-            deviceId: msg.deviceId,
-            name: msg.name || 'Friend',
-            role: 'guest',
-            isHost: false,
-            joinedAt: Date.now()
-          }];
-          this.notifyState();
+        const joinInstance = msg.instanceId || msg.senderId;
+        const existingIdx = this.participants.findIndex(
+          (p) => (p.instanceId || p.deviceId) === joinInstance
+        );
+        const entry = {
+          deviceId: msg.deviceId,
+          instanceId: joinInstance,
+          name: msg.name || 'Friend',
+          role: 'guest',
+          isHost: false,
+          isMe: false,
+          joinedAt: Date.now(),
+        };
+        if (existingIdx >= 0) {
+          this.participants = this.participants.map((p, i) => (i === existingIdx ? { ...p, ...entry } : p));
+        } else {
+          this.participants = [...this.participants, entry];
         }
+        this.notifyState();
 
-        // If I am Host, respond with immediate full state sync TARGETED to this newly joined device
+        // Host replies with full state targeted to this joining instance + updated roster to everyone
         if (this.role === 'host' && this.onSyncCommandCallback) {
-          const currentState = this.onSyncCommandCallback('GET_CURRENT_STATE');
-          if (currentState) {
-            let currentPos = 0;
-            if (typeof window !== 'undefined' && window.audioEngine && typeof window.audioEngine.getCurrentTime === 'function') {
-              currentPos = window.audioEngine.getCurrentTime();
-            }
-            if (!currentPos && currentState.currentTime) {
-              currentPos = currentState.currentTime;
-            }
+          const snap = this.getLivePlaybackSnapshot();
+          this.publishMessage({
+            type: 'SYNC_FULL_STATE',
+            targetInstanceId: joinInstance,
+            targetDeviceId: msg.deviceId,
+            currentTrack: snap.currentTrack,
+            isPlaying: snap.isPlaying,
+            currentTime: snap.currentTime,
+            queue: snap.queue,
+            allowGuestControl: this.allowGuestControl,
+            participants: this.participants,
+            stateVersion: this.lastStateChangeAt || Date.now(),
+          });
 
-            this.publishMessage({
-              type: 'SYNC_FULL_STATE',
-              targetDeviceId: msg.deviceId,
-              currentTrack: currentState.currentTrack,
-              isPlaying: currentState.isPlaying,
-              currentTime: currentPos || 0,
-              queue: currentState.queue || [],
-              allowGuestControl: this.allowGuestControl,
-              participants: this.participants, // Send complete participant roster to new member
-            });
-
-            // Broadcast updated participants roster to ALL existing members in room
-            this.publishMessage({
-              type: 'PARTICIPANTS_UPDATE',
-              participants: this.participants,
-            });
-          }
+          this.publishMessage({
+            type: 'PARTICIPANTS_UPDATE',
+            participants: this.participants,
+          });
         }
         break;
       }
 
       case 'PARTICIPANTS_UPDATE': {
         if (msg.participants && Array.isArray(msg.participants)) {
-          this.participants = msg.participants.map(p => ({
-            ...p,
-            isHost: p.isHost || p.role === 'host',
-            isMe: p.deviceId === this.deviceId
-          }));
+          this.participants = this.normalizeParticipants(msg.participants);
           this.notifyState();
         }
         break;
@@ -465,22 +599,23 @@ class JamService {
           this.allowGuestControl = msg.allowGuestControl;
         }
 
-        // Sync full participants list from host
         if (msg.participants && Array.isArray(msg.participants)) {
-          this.participants = msg.participants.map(p => ({
-            ...p,
-            isHost: p.isHost || p.role === 'host',
-            isMe: p.deviceId === this.deviceId
-          }));
+          this.participants = this.normalizeParticipants(msg.participants);
           this.notifyState();
         }
 
-        // If message was specifically targeted to a different joining guest, do not disturb existing local playback
-        if (msg.targetDeviceId && msg.targetDeviceId !== this.deviceId) {
+        // Ignore full state snapshots targeted strictly to another newly joining instance
+        if (msg.targetInstanceId && msg.targetInstanceId !== this.instanceId) {
+          return;
+        }
+        if (!msg.targetInstanceId && msg.targetDeviceId && msg.targetDeviceId !== this.deviceId) {
           return;
         }
 
-        // Apply state through callback
+        if (msg.stateVersion) {
+          this.lastStateChangeAt = Math.max(this.lastStateChangeAt, msg.stateVersion);
+        }
+
         if (this.onSyncCommandCallback) {
           this.onSyncCommandCallback('APPLY_SYNC_STATE', msg);
         }
@@ -489,14 +624,10 @@ class JamService {
       }
 
       case 'HEARTBEAT': {
-        // Automatically sync participants list from host heartbeat if different
         if (msg.participants && Array.isArray(msg.participants)) {
-          if (this.participants.length !== msg.participants.length) {
-            this.participants = msg.participants.map(p => ({
-              ...p,
-              isHost: p.isHost || p.role === 'host',
-              isMe: p.deviceId === this.deviceId
-            }));
+          const normalized = this.normalizeParticipants(msg.participants);
+          if (normalized.length !== this.participants.length) {
+            this.participants = normalized;
             this.notifyState();
           }
         }
@@ -508,6 +639,7 @@ class JamService {
       }
 
       case 'PLAY': {
+        if (msg.sentAt) this.lastStateChangeAt = Math.max(this.lastStateChangeAt, msg.sentAt);
         if (this.onSyncCommandCallback) {
           this.onSyncCommandCallback('REMOTE_PLAY', msg);
         }
@@ -515,6 +647,7 @@ class JamService {
       }
 
       case 'PAUSE': {
+        if (msg.sentAt) this.lastStateChangeAt = Math.max(this.lastStateChangeAt, msg.sentAt);
         if (this.onSyncCommandCallback) {
           this.onSyncCommandCallback('REMOTE_PAUSE', msg);
         }
@@ -522,6 +655,7 @@ class JamService {
       }
 
       case 'SEEK': {
+        if (msg.sentAt) this.lastStateChangeAt = Math.max(this.lastStateChangeAt, msg.sentAt);
         if (this.onSyncCommandCallback) {
           this.onSyncCommandCallback('REMOTE_SEEK', msg);
         }
@@ -529,6 +663,7 @@ class JamService {
       }
 
       case 'TRACK_CHANGE': {
+        if (msg.sentAt) this.lastStateChangeAt = Math.max(this.lastStateChangeAt, msg.sentAt);
         if (this.onSyncCommandCallback) {
           this.onSyncCommandCallback('REMOTE_TRACK_CHANGE', msg);
         }
@@ -543,7 +678,11 @@ class JamService {
       }
 
       case 'LEAVE': {
-        this.participants = this.participants.filter(p => p.deviceId !== msg.deviceId);
+        const leaveKey = msg.instanceId || msg.senderId || msg.deviceId;
+        this.participants = this.participants.filter((p) => {
+          if (msg.instanceId && p.instanceId) return p.instanceId !== msg.instanceId;
+          return (p.instanceId || p.deviceId) !== leaveKey;
+        });
         this.notifyState();
         if (this.role === 'host') {
           this.publishMessage({
@@ -555,8 +694,9 @@ class JamService {
       }
 
       case 'USER_UPDATE': {
-        this.participants = this.participants.map(p => {
-          if (p.deviceId === msg.deviceId) {
+        const targetKey = msg.senderId || msg.deviceId;
+        this.participants = this.participants.map((p) => {
+          if ((p.instanceId || p.deviceId) === targetKey || p.deviceId === msg.deviceId) {
             return { ...p, name: msg.name };
           }
           return p;
@@ -580,47 +720,55 @@ class JamService {
 
   // Outbound action triggers (invoked by user actions in player store)
   broadcastPlay(currentTime, track) {
-    const trackObj = typeof track === 'object' ? track : null;
+    this.lastStateChangeAt = Date.now();
+    const trackObj = typeof track === 'object' ? compactTrack(track) : null;
     const trackId = trackObj ? trackObj.id : (typeof track === 'string' ? track : null);
     this.publishMessage({
       type: 'PLAY',
       trackId: trackId || null,
       track: trackObj,
       currentTime: currentTime || 0,
+      stateVersion: this.lastStateChangeAt,
     });
   }
 
   broadcastPause(currentTime, track) {
-    const trackObj = typeof track === 'object' ? track : null;
+    this.lastStateChangeAt = Date.now();
+    const trackObj = typeof track === 'object' ? compactTrack(track) : null;
     const trackId = trackObj ? trackObj.id : (typeof track === 'string' ? track : null);
     this.publishMessage({
       type: 'PAUSE',
       trackId: trackId || null,
       track: trackObj,
       currentTime: currentTime || 0,
+      stateVersion: this.lastStateChangeAt,
     });
   }
 
   broadcastSeek(seconds) {
+    this.lastStateChangeAt = Date.now();
     this.publishMessage({
       type: 'SEEK',
       currentTime: seconds,
+      stateVersion: this.lastStateChangeAt,
     });
   }
 
   broadcastTrackChange(track, queue, startSeconds = 0) {
+    this.lastStateChangeAt = Date.now();
     this.publishMessage({
       type: 'TRACK_CHANGE',
-      track,
-      queue,
+      track: compactTrack(track),
+      queue: compactQueue(queue),
       startSeconds,
+      stateVersion: this.lastStateChangeAt,
     });
   }
 
   broadcastQueueUpdate(queue) {
     this.publishMessage({
       type: 'QUEUE_UPDATE',
-      queue,
+      queue: compactQueue(queue),
     });
   }
 
@@ -628,7 +776,7 @@ class JamService {
     this.allowGuestControl = allowed;
     this.publishMessage({
       type: 'CONTROL_SETTING',
-      allowGuestControl: allowed
+      allowGuestControl: allowed,
     });
     this.notifyState();
   }
@@ -645,7 +793,7 @@ class JamService {
         participants: this.participants,
         allowGuestControl: this.allowGuestControl,
         userName: this.userName,
-        deviceId: this.deviceId
+        deviceId: this.deviceId,
       });
     }
   }
