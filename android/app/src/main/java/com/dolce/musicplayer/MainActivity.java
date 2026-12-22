@@ -76,6 +76,23 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    public static void sendPlaybackStateToWeb(final boolean playing) {
+        if (instance != null && instance.bridge != null && instance.bridge.getWebView() != null) {
+            instance.runOnUiThread(() -> {
+                try {
+                    WebView webView = instance.bridge.getWebView();
+                    if (webView != null) {
+                        String js = "if (window.audioEngine) { window.audioEngine.isCurrentlyPlaying = " + playing + "; }" +
+                                    "if (window.usePlayerStore) { window.usePlayerStore.setState({ isPlaying: " + playing + ", isLoading: false }); }";
+                        webView.evaluateJavascript(js, null);
+                    }
+                } catch (Exception e) {
+                    e.printStackTrace();
+                }
+            });
+        }
+    }
+
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         instance = this;

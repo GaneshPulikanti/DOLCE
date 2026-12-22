@@ -8,8 +8,17 @@ import { jamService } from '../services/jamService';
 let isApplyingRemoteJamSync = false;
 let lastLocalControlAt = 0;
 let lastRemoteSyncAt = 0;
+let lastAutoSeekAt = 0;
+let lastTrackLoadAt = 0;
+let lastSeenHostHeartbeat = null;
 let activeExpansionToken = 0;
 let activeExpansionPromise = null;
+
+// Drift tolerance & cooldown tuned so normal buffering/jitter never triggers 4-second seek loops
+const HEARTBEAT_DRIFT_SEEK_SEC = 4.5;
+const HEARTBEAT_SEEK_COOLDOWN_MS = 8000;
+const HEARTBEAT_CONTROL_GRACE_MS = 5000;
+const TRACK_LOAD_GRACE_MS = 4000;
 
 export const usePlayerStore = create(
   persist(
@@ -73,21 +82,57 @@ export const usePlayerStore = create(
         }
 
         if (command === 'APPLY_HEARTBEAT') {
-          const { trackId, currentTrack: hostTrack, isPlaying: hostPlaying, currentTime: hostTime } = data;
+          const {
+            trackId,
+            currentTrack: hostTrack,
+            isPlaying: hostPlaying,
+            currentTime: hostTime,
+            isTimeStalled,
+            sentAt,
+          } = data;
           const resolvedTrackId = hostTrack?.id || trackId;
           if (!resolvedTrackId) return;
 
-          // Grace window so a guest's own tap isn't reverted before the host receives it
-          if (Date.now() - lastLocalControlAt < 3500) return;
+          const now = Date.now();
 
-          const { currentTrack, isPlaying: localPlaying } = get();
-          const targetTime = hostTime || 0;
+          // Ignore heartbeats shortly after any local or remote action so controls settle smoothly
+          if (now - lastLocalControlAt < HEARTBEAT_CONTROL_GRACE_MS) return;
+          if (now - lastRemoteSyncAt < HEARTBEAT_CONTROL_GRACE_MS) return;
+
+          // Detect stalled/frozen host clock on the receiver side too (works even with older host APKs!)
+          let hostClockFrozen = Boolean(isTimeStalled);
+          if (
+            hostPlaying &&
+            typeof hostTime === 'number' &&
+            lastSeenHostHeartbeat &&
+            lastSeenHostHeartbeat.trackId === resolvedTrackId &&
+            lastSeenHostHeartbeat.isPlaying
+          ) {
+            const elapsedSec = (now - lastSeenHostHeartbeat.receivedAt) / 1000;
+            const hostAdvancedSec = hostTime - lastSeenHostHeartbeat.time;
+            if (elapsedSec >= 2.0 && hostAdvancedSec < 0.5) {
+              hostClockFrozen = true;
+            }
+          }
+          lastSeenHostHeartbeat = {
+            trackId: resolvedTrackId,
+            isPlaying: Boolean(hostPlaying),
+            time: typeof hostTime === 'number' ? hostTime : 0,
+            receivedAt: now,
+          };
+
+          const { currentTrack, isPlaying: localPlaying, isLoading } = get();
+          // Small safe transit compensation only if clocks agree closely (0..2.5s)
+          const rawTransitMs = typeof sentAt === 'number' ? now - sentAt : 0;
+          const transitSec = hostPlaying && rawTransitMs >= 0 && rawTransitMs <= 2500 ? rawTransitMs / 1000 : 0;
+          const targetTime = (typeof hostTime === 'number' ? hostTime : 0) + transitSec;
 
           // 1. Self-heal track mismatch (if a TRACK_CHANGE packet was missed while offline/locked)
           if (!currentTrack || currentTrack.id !== resolvedTrackId) {
             if (hostTrack && hostTrack.id) {
               isApplyingRemoteJamSync = true;
-              lastRemoteSyncAt = Date.now();
+              lastRemoteSyncAt = now;
+              lastTrackLoadAt = now;
               try {
                 get().playTrack(hostTrack, get().queue.length > 0 ? get().queue : [hostTrack], targetTime);
                 if (!hostPlaying) {
@@ -101,22 +146,27 @@ export const usePlayerStore = create(
             return;
           }
 
-          // 2. Self-heal play/pause mismatch
-          if (Boolean(hostPlaying) !== Boolean(localPlaying)) {
+          // 2. Self-heal play/pause mismatch (skip if host clock looks stalled/buffering)
+          if (Boolean(hostPlaying) !== Boolean(localPlaying) && !hostClockFrozen) {
             isApplyingRemoteJamSync = true;
-            lastRemoteSyncAt = Date.now();
+            lastRemoteSyncAt = now;
             try {
               if (hostPlaying) {
                 audioEngine.currentVideoId = resolvedTrackId;
                 audioEngine.resume(true);
                 const localTime = audioEngine.getCurrentTime() || get().currentTime || 0;
-                if (Math.abs(localTime - targetTime) > 2.5) {
+                if (
+                  now - lastAutoSeekAt > HEARTBEAT_SEEK_COOLDOWN_MS &&
+                  Math.abs(localTime - targetTime) > HEARTBEAT_DRIFT_SEEK_SEC
+                ) {
+                  lastAutoSeekAt = now;
                   audioEngine.seek(targetTime);
+                  set({ currentTime: targetTime });
                 }
-                set({ isPlaying: true, currentTime: targetTime });
+                set({ isPlaying: true });
               } else {
                 audioEngine.pause();
-                set({ isPlaying: false, currentTime: targetTime });
+                set({ isPlaying: false });
               }
             } finally {
               isApplyingRemoteJamSync = false;
@@ -124,12 +174,21 @@ export const usePlayerStore = create(
             return;
           }
 
-          // 3. Smooth position drift sync when both are playing the same song
-          if (hostPlaying && localPlaying) {
+          // 3. Smooth position drift sync (NEVER seek to a frozen/stalled host or rapidly in a loop!)
+          if (
+            hostPlaying &&
+            localPlaying &&
+            !isLoading &&
+            !hostClockFrozen &&
+            now - lastTrackLoadAt > TRACK_LOAD_GRACE_MS &&
+            now - lastAutoSeekAt > HEARTBEAT_SEEK_COOLDOWN_MS &&
+            typeof hostTime === 'number'
+          ) {
             const localTime = audioEngine.getCurrentTime() || get().currentTime || 0;
-            if (hostTime !== undefined && Math.abs(localTime - hostTime) > 2.5) {
-              audioEngine.seek(hostTime);
-              set({ currentTime: hostTime });
+            if (Math.abs(localTime - targetTime) > HEARTBEAT_DRIFT_SEEK_SEC) {
+              lastAutoSeekAt = now;
+              audioEngine.seek(targetTime);
+              set({ currentTime: targetTime });
             }
           }
           return;
@@ -149,6 +208,7 @@ export const usePlayerStore = create(
 
             // If audio engine has not loaded this track yet, load and play it
             if (targetTrackId && targetTrackId !== activeId) {
+              lastTrackLoadAt = Date.now();
               if (targetTrack) {
                 get().playTrack(targetTrack, get().queue, targetTime);
               } else {
@@ -159,8 +219,9 @@ export const usePlayerStore = create(
               audioEngine.currentVideoId = targetTrackId || activeId;
               audioEngine.resume(true);
 
-              // Only seek if drift > 2.5s
-              if (targetTime !== undefined && Math.abs(localTime - targetTime) > 2.5) {
+              // Only seek if meaningfully out of sync (> 4.5s) to avoid stutter jump-backs
+              if (targetTime !== undefined && Math.abs(localTime - targetTime) > HEARTBEAT_DRIFT_SEEK_SEC) {
+                lastAutoSeekAt = Date.now();
                 audioEngine.seek(targetTime);
               }
             }
@@ -404,6 +465,8 @@ export const usePlayerStore = create(
             currentTime: startSeconds,
           });
 
+          lastTrackLoadAt = Date.now();
+          lastAutoSeekAt = 0;
           audioEngine.playTrack(track.id, startSeconds);
           recordHistory(track);
 

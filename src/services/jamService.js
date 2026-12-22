@@ -56,6 +56,7 @@ class JamService {
     this.allowGuestControl = true;
     this.heartbeatTimer = null;
     this.heartbeatStateGetter = null;
+    this.lastHeartbeatSample = null;
     this.isConnecting = false;
     this.isConnected = false;
     this.messageSeq = 0;
@@ -229,8 +230,17 @@ class JamService {
       || {};
 
     let currentPos = 0;
-    if (typeof window !== 'undefined' && window.audioEngine && typeof window.audioEngine.getCurrentTime === 'function') {
-      currentPos = window.audioEngine.getCurrentTime() || 0;
+    let engineIsPlaying = Boolean(state.isPlaying);
+    if (typeof window !== 'undefined' && window.audioEngine) {
+      if (typeof window.audioEngine.getCurrentTime === 'function') {
+        const enginePos = window.audioEngine.getCurrentTime();
+        if (typeof enginePos === 'number' && enginePos > 0) {
+          currentPos = enginePos;
+        }
+      }
+      if (typeof window.audioEngine.getIsPlaying === 'function') {
+        engineIsPlaying = Boolean(window.audioEngine.getIsPlaying());
+      }
     }
     if (!currentPos && state.currentTime) {
       currentPos = state.currentTime;
@@ -238,7 +248,7 @@ class JamService {
 
     return {
       currentTrack: compactTrack(state.currentTrack),
-      isPlaying: Boolean(state.isPlaying),
+      isPlaying: engineIsPlaying,
       currentTime: currentPos || 0,
       queue: compactQueue(state.queue),
     };
@@ -446,32 +456,60 @@ class JamService {
    */
   leaveSession() {
     this.clearSession();
-    if (this.isConnected && this.roomCode) {
-      this.publishMessage({
-        type: 'LEAVE',
-        deviceId: this.deviceId,
-        instanceId: this.instanceId,
-        name: this.userName,
-      });
-    }
-
     this.stopHostHeartbeat();
 
-    if (this.client) {
-      try { this.client.end(true); } catch (_) {}
-      this.client = null;
-    }
+    const clientToClose = this.client;
+    const topicToLeave = this.roomCode ? this.getTopic(this.roomCode) : null;
+    const shouldAnnounceLeave = Boolean(clientToClose && this.isConnected && topicToLeave);
+    const leavePayload = shouldAnnounceLeave
+      ? JSON.stringify({
+          type: 'LEAVE',
+          deviceId: this.deviceId,
+          instanceId: this.instanceId,
+          isHost: this.role === 'host',
+          name: this.userName,
+          seq: ++this.messageSeq,
+          senderId: this.instanceId,
+          senderName: this.userName,
+          sentAt: Date.now(),
+        })
+      : null;
 
+    this.client = null;
     this.roomCode = null;
     this.role = null;
     this.participants = [];
     this.heartbeatStateGetter = null;
+    this.lastHeartbeatSample = null;
     this.isConnected = false;
     this.isConnecting = false;
     this.messageSeq = 0;
     this.lastProcessedSeqBySender.clear();
     this.lastStateChangeAt = 0;
     this.notifyState();
+
+    if (clientToClose) {
+      if (shouldAnnounceLeave && leavePayload) {
+        let closed = false;
+        const closeClient = () => {
+          if (closed) return;
+          closed = true;
+          try { clientToClose.end(true); } catch (_) {}
+        };
+        const safetyTimer = setTimeout(closeClient, 400);
+        try {
+          clientToClose.publish(topicToLeave, leavePayload, { qos: 1 }, () => {
+            clearTimeout(safetyTimer);
+            setTimeout(closeClient, 50);
+          });
+        } catch (_) {
+          clearTimeout(safetyTimer);
+          closeClient();
+        }
+      } else {
+        try { clientToClose.end(true); } catch (_) {}
+      }
+    }
   }
 
   publishMessage(msg) {
@@ -498,17 +536,41 @@ class JamService {
     if (typeof getStateCallback === 'function') {
       this.heartbeatStateGetter = getStateCallback;
     }
+    this.lastHeartbeatSample = null;
     this.stopHostHeartbeat();
     this.heartbeatTimer = setInterval(() => {
       if (this.role !== 'host' || !this.isConnected) return;
+      // Don't spam heartbeats when alone in the room
+      if (this.participants.length <= 1) return;
+
       const snap = this.getLivePlaybackSnapshot();
+      const now = Date.now();
+      const trackId = snap.currentTrack?.id || null;
+
+      // Detect if host's clock is stalled/buffering while reporting isPlaying=true
+      let isTimeStalled = false;
+      if (snap.isPlaying && trackId && this.lastHeartbeatSample && this.lastHeartbeatSample.trackId === trackId && this.lastHeartbeatSample.isPlaying) {
+        const elapsed = (now - this.lastHeartbeatSample.at) / 1000;
+        const advanced = snap.currentTime - this.lastHeartbeatSample.time;
+        if (elapsed >= 2.0 && advanced < 0.5) {
+          isTimeStalled = true;
+        }
+      }
+      this.lastHeartbeatSample = {
+        trackId,
+        isPlaying: snap.isPlaying,
+        time: snap.currentTime,
+        at: now,
+      };
 
       this.publishMessage({
         type: 'HEARTBEAT',
-        trackId: snap.currentTrack?.id || null,
+        role: 'host',
+        trackId,
         currentTrack: snap.currentTrack,
         isPlaying: snap.isPlaying,
         currentTime: snap.currentTime,
+        isTimeStalled,
         stateVersion: this.lastStateChangeAt,
         participants: this.participants,
       });
@@ -624,6 +686,9 @@ class JamService {
       }
 
       case 'HEARTBEAT': {
+        // Ignore stray heartbeats from non-host clients (prevents split-brain seek loops)
+        if (msg.role && msg.role !== 'host') return;
+
         if (msg.participants && Array.isArray(msg.participants)) {
           const normalized = this.normalizeParticipants(msg.participants);
           if (normalized.length !== this.participants.length) {

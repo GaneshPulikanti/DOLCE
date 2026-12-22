@@ -195,12 +195,15 @@ public class BackgroundAudioService extends Service {
                         if (state == 1) { // PLAYING
                             currentIsPlaying = true;
                             updateAndPostNotification();
+                            MainActivity.sendPlaybackStateToWeb(true);
                         } else if (state == 2) { // PAUSED
                             currentIsPlaying = false;
                             updateAndPostNotification();
+                            MainActivity.sendPlaybackStateToWeb(false);
                         } else if (state == 0) { // ENDED
                             currentIsPlaying = false;
                             updateAndPostNotification();
+                            MainActivity.sendPlaybackStateToWeb(false);
                             MainActivity.sendMediaControlToWeb("next");
                         }
                     }
