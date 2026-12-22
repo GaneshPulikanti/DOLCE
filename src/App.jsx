@@ -15,8 +15,9 @@ import { useJamStore, initJamAutoRestore } from './store/useJamStore';
 import { extractArtworkColor } from './services/colorExtractor';
 
 export const App = () => {
-  const { activeTab, setActiveTab } = useSearchStore();
-  const { currentTrack } = usePlayerStore();
+  const activeTab = useSearchStore((s) => s.activeTab);
+  const currentTrackId = usePlayerStore((s) => s.currentTrack?.id);
+  const currentArtworkUrl = usePlayerStore((s) => s.currentTrack?.artworkUrl);
   const [themePalette, setThemePalette] = useState(null);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
@@ -26,10 +27,10 @@ export const App = () => {
   }, []);
 
   useEffect(() => {
-    if (currentTrack?.artworkUrl) {
-      extractArtworkColor(currentTrack.artworkUrl).then(setThemePalette);
+    if (currentArtworkUrl) {
+      extractArtworkColor(currentArtworkUrl).then(setThemePalette);
     }
-  }, [currentTrack?.artworkUrl, currentTrack?.id]);
+  }, [currentArtworkUrl, currentTrackId]);
 
 
   const orb1Style = themePalette ? {

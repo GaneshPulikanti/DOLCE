@@ -85,6 +85,7 @@ export const CoverImage = ({
       referrerPolicy="no-referrer"
       className={className}
       loading={loading}
+      decoding="async"
       onLoad={handleLoad}
       onError={(e) => advanceFallback(e.currentTarget.currentSrc || e.currentTarget.src)}
     />

@@ -12,11 +12,25 @@ db.version(4).stores({
 });
 
 // ─── Favorites ───
+const favoriteListeners = new Set();
+
+export function onFavoritesChange(cb) {
+  favoriteListeners.add(cb);
+  return () => favoriteListeners.delete(cb);
+}
+
+function emitFavoritesChange(trackId, isLiked) {
+  for (const cb of favoriteListeners) {
+    try { cb(trackId, isLiked); } catch (_) {}
+  }
+}
+
 export async function toggleFavorite(track) {
   if (!track || !track.id) return false;
   const existing = await db.favorites.get(track.id);
   if (existing) {
     await db.favorites.delete(track.id);
+    emitFavoritesChange(track.id, false);
     return false;
   } else {
     await db.favorites.put({
@@ -27,6 +41,7 @@ export async function toggleFavorite(track) {
       duration: track.duration,
       addedAt: Date.now(),
     });
+    emitFavoritesChange(track.id, true);
     return true;
   }
 }

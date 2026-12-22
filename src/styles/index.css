@@ -74,8 +74,9 @@ html, body {
 }
 
 #root, main {
-  touch-action: pan-y;
+  touch-action: pan-x pan-y;
   overscroll-behavior-x: none;
+  -webkit-overflow-scrolling: touch;
 }
 
 #root {
@@ -85,19 +86,18 @@ html, body {
   flex-direction: column;
 }
 
-/* Custom Glassmorphism Containers (Ultra-lightweight GPU rendering) */
+/* Custom Glassmorphism Containers (Ultra-lightweight GPU rendering — no per-card blur) */
 .glass-panel {
   background: var(--glass-fill);
   border: 1px solid var(--glass-border);
-  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
   border-radius: 20px;
 }
 
-@supports (backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px)) {
-  .glass-panel {
-    backdrop-filter: blur(8px);
-    -webkit-backdrop-filter: blur(8px);
-  }
+/* Skip layout/paint for off-screen horizontal Home shelves until scrolled near */
+.home-section-deferred {
+  content-visibility: auto;
+  contain-intrinsic-size: 0 320px;
 }
 
 .glass-card {

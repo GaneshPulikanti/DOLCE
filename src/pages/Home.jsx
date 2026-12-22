@@ -39,10 +39,10 @@ export const Home = () => {
   const quickPicks = feedData.quickPicks || [];
   const newAlbums = feedData.newAlbums || [];
   const [loading, setLoading] = useState(() => sections.length === 0);
-  const favorites = useLiveQuery(() => db.favorites.toArray()) || [];
+  const favoritesCount = useLiveQuery(() => db.favorites.count()) || 0;
   const historyCount = useLiveQuery(() => db.history.count()) || 0;
-  const { setActiveTab } = useSearchStore();
-  const { playTrack } = usePlayerStore();
+  const setActiveTab = useSearchStore((s) => s.setActiveTab);
+  const playTrack = usePlayerStore((s) => s.playTrack);
 
   useEffect(() => {
     let isMounted = true;
@@ -115,7 +115,7 @@ export const Home = () => {
               <div
                 key={track.id}
                 onClick={() => playTrack(track, [track])}
-                className="group relative h-14 sm:h-16 rounded-xl glass-panel bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 flex items-center overflow-hidden cursor-pointer transition-all duration-200 hover:scale-[1.01] shadow-md select-none"
+                className="group relative h-14 sm:h-16 rounded-xl glass-panel bg-white/[0.04] hover:bg-white/[0.09] border border-white/10 flex items-center overflow-hidden cursor-pointer transition-[background-color,transform] duration-200 hover:scale-[1.01] select-none"
               >
                 <div className="w-14 sm:w-16 h-14 sm:h-16 flex-shrink-0 bg-white/5 overflow-hidden">
                   <CoverImage
@@ -146,10 +146,10 @@ export const Home = () => {
       )}
 
       {/* ── Synced Liked Songs Card (If favorites exist) ── */}
-      {(activeFilter === 'all' || activeFilter === 'made_for_you') && favorites.length > 0 && (
+      {(activeFilter === 'all' || activeFilter === 'made_for_you') && favoritesCount > 0 && (
         <div
           onClick={() => setActiveTab('library')}
-          className="w-full rounded-2xl p-4 sm:p-5 glass-panel border border-white/12 bg-white/[0.03] backdrop-blur-2xl flex items-center justify-between cursor-pointer hover:bg-white/[0.07] transition-all shadow-lg"
+          className="w-full rounded-2xl p-4 sm:p-5 glass-panel border border-white/12 bg-white/[0.03] flex items-center justify-between cursor-pointer hover:bg-white/[0.07] transition-colors"
         >
           <div className="flex items-center gap-4">
             <div className="w-12 h-12 rounded-xl bg-gradient-to-tr from-pink-600 to-red-500 flex items-center justify-center shadow-lg shadow-pink-600/30 flex-shrink-0">
@@ -158,7 +158,7 @@ export const Home = () => {
             <div className="flex flex-col min-w-0">
               <h4 className="text-base font-bold text-white">Liked Songs</h4>
               <p className="text-xs text-white/50 mt-0.5 truncate">
-                {favorites.length} songs synchronized · Offline play
+                {favoritesCount} songs synchronized · Offline play
               </p>
             </div>
           </div>
@@ -183,7 +183,10 @@ export const Home = () => {
       ) : (
         <>
           {filteredSections.map((section, idx) => (
-            <section key={`${section.title}-${idx}`} className="flex flex-col gap-3">
+            <section
+              key={`${section.title}-${idx}`}
+              className={`flex flex-col gap-3 ${idx >= 2 ? 'home-section-deferred' : ''}`}
+            >
               <div
                 className={`flex items-end justify-between gap-2 ${section.browseId ? 'cursor-pointer group' : ''}`}
                 onClick={() => {
@@ -215,7 +218,10 @@ export const Home = () => {
               </div>
 
               {/* Horizontal Scroll Carousel */}
-              <div className="flex items-center gap-4 overflow-x-auto pb-4 pt-1 no-scrollbar scroll-smooth">
+              <div
+                className="flex items-center gap-4 overflow-x-auto pb-4 pt-1 no-scrollbar"
+                style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch' }}
+              >
                 {section.tracks.map((track) => (
                   <div key={track.id} className="w-40 lg:w-44 flex-shrink-0">
                     <TrackCard track={track} queue={section.tracks} />
@@ -227,7 +233,7 @@ export const Home = () => {
 
           {/* ── New Albums & Singles (From YTM Explore) ── */}
           {(activeFilter === 'all' || activeFilter === 'charts') && newAlbums.length > 0 && (
-            <section className="flex flex-col gap-3">
+            <section className="flex flex-col gap-3 home-section-deferred">
               <div className="flex flex-col">
                 <h3 className="text-lg lg:text-xl font-bold text-white flex items-center gap-2">
                   <Disc size={18} className="text-purple-400" />
@@ -235,7 +241,10 @@ export const Home = () => {
                 </h3>
                 <span className="text-xs text-white/45 mt-0.5">Fresh official albums & singles</span>
               </div>
-              <div className="flex items-center gap-4 overflow-x-auto pb-4 pt-1 no-scrollbar scroll-smooth">
+              <div
+                className="flex items-center gap-4 overflow-x-auto pb-4 pt-1 no-scrollbar"
+                style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch' }}
+              >
                 {newAlbums.map((album) => (
                   <div
                     key={album.id}
@@ -243,7 +252,7 @@ export const Home = () => {
                       setSelectedCollection({ ...album, type: 'album' });
                       setIsCollectionOpen(true);
                     }}
-                    className="w-40 lg:w-44 flex-shrink-0 group relative rounded-2xl glass-panel p-3 bg-white/[0.03] border border-white/10 hover:bg-white/[0.08] hover:border-white/25 transition-all duration-300 cursor-pointer flex flex-col gap-2.5 shadow-lg"
+                    className="w-40 lg:w-44 flex-shrink-0 group relative rounded-2xl glass-panel p-3 bg-white/[0.03] border border-white/10 hover:bg-white/[0.08] hover:border-white/25 transition-[background-color,border-color] duration-200 cursor-pointer flex flex-col gap-2.5"
                   >
                     <div className="relative aspect-square w-full rounded-xl overflow-hidden bg-black/40">
                       <CoverImage

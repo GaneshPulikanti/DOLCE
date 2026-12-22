@@ -1,48 +1,119 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback, memo } from 'react';
 import { Play, Pause, Heart, ListPlus, Check } from 'lucide-react';
 import { usePlayerStore } from '../store/usePlayerStore';
-import { toggleFavorite, isFavorite } from '../services/db';
+import { db, toggleFavorite, onFavoritesChange } from '../services/db';
 import { CoverImage } from './CoverImage';
 
-export const TrackCard = ({ track, queue = [] }) => {
-  const { currentTrack, isPlaying, playTrack, togglePlayPause, addToQueue } = usePlayerStore();
-  const [liked, setLiked] = useState(false);
-  const [addedQueue, setAddedQueue] = useState(false);
+// Shared single-query Favorites cache so 140+ mounted cards never fire 140+ IndexedDB queries
+let cachedFavIds = null;
+let favLoadPromise = null;
+const favSubscribers = new Set();
 
-  const isCurrent = currentTrack?.id === track.id;
+function ensureFavCache() {
+  if (cachedFavIds) return Promise.resolve(cachedFavIds);
+  if (!favLoadPromise) {
+    favLoadPromise = db.favorites
+      .toCollection()
+      .primaryKeys()
+      .then((keys) => {
+        cachedFavIds = new Set(keys);
+        favSubscribers.forEach((fn) => fn());
+        return cachedFavIds;
+      })
+      .catch(() => {
+        cachedFavIds = new Set();
+        return cachedFavIds;
+      });
+
+    onFavoritesChange((trackId, isLiked) => {
+      if (!cachedFavIds) return;
+      if (isLiked) cachedFavIds.add(trackId);
+      else cachedFavIds.delete(trackId);
+      favSubscribers.forEach((fn) => fn(trackId));
+    });
+  }
+  return favLoadPromise;
+}
+
+function useIsFavorite(trackId) {
+  const [liked, setLiked] = useState(() => (cachedFavIds ? cachedFavIds.has(trackId) : false));
 
   useEffect(() => {
-    isFavorite(track.id).then(setLiked);
-  }, [track.id]);
+    let active = true;
+    const sync = (changedId) => {
+      if (!active || !cachedFavIds) return;
+      if (changedId && changedId !== trackId) return;
+      setLiked(cachedFavIds.has(trackId));
+    };
+
+    favSubscribers.add(sync);
+    if (cachedFavIds) {
+      setLiked(cachedFavIds.has(trackId));
+    } else {
+      ensureFavCache().then(() => sync());
+    }
+
+    return () => {
+      active = false;
+      favSubscribers.delete(sync);
+    };
+  }, [trackId]);
+
+  return [liked, setLiked];
+}
+
+export const TrackCard = memo(({ track, queue = [] }) => {
+  // Fine-grained selectors: cards never re-render on 400ms currentTime progress ticks
+  const isCurrent = usePlayerStore((s) => s.currentTrack?.id === track.id);
+  const isCurrentPlaying = usePlayerStore((s) => s.isPlaying && s.currentTrack?.id === track.id);
+  const playTrack = usePlayerStore((s) => s.playTrack);
+  const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
+
+  const [liked, setLiked] = useIsFavorite(track.id);
+  const [addedQueue, setAddedQueue] = useState(false);
 
   const effectiveQueue = queue && queue.length > 0 ? queue : [track];
 
-  const handlePlayClick = (e) => {
-    e.stopPropagation();
-    if (isCurrent) {
-      togglePlayPause();
-    } else {
-      playTrack(track, effectiveQueue);
-    }
-  };
+  const handleCardClick = useCallback(() => {
+    playTrack(track, effectiveQueue);
+  }, [playTrack, track, effectiveQueue]);
 
-  const handleLikeClick = async (e) => {
-    e.stopPropagation();
-    const newStatus = await toggleFavorite(track);
-    setLiked(newStatus);
-  };
+  const handlePlayClick = useCallback(
+    (e) => {
+      e.stopPropagation();
+      if (isCurrent) {
+        togglePlayPause();
+      } else {
+        playTrack(track, effectiveQueue);
+      }
+    },
+    [isCurrent, togglePlayPause, playTrack, track, effectiveQueue]
+  );
 
-  const handleAddToQueueClick = (e) => {
-    e.stopPropagation();
-    addToQueue(track);
-    setAddedQueue(true);
-    setTimeout(() => setAddedQueue(false), 2000);
-  };
+  const handleLikeClick = useCallback(
+    async (e) => {
+      e.stopPropagation();
+      const newStatus = await toggleFavorite(track);
+      setLiked(newStatus);
+    },
+    [track, setLiked]
+  );
+
+  const handleAddToQueueClick = useCallback(
+    (e) => {
+      e.stopPropagation();
+      addToQueue(track);
+      setAddedQueue(true);
+      setTimeout(() => setAddedQueue(false), 2000);
+    },
+    [addToQueue, track]
+  );
 
   return (
     <div
-      onClick={() => playTrack(track, effectiveQueue)}
-      className={`group relative glass-panel border border-white/10 p-3 rounded-2xl flex flex-col cursor-pointer transition-all duration-300 bg-white/[0.04] hover:bg-white/[0.09] hover:-translate-y-1 shadow-lg ${
+      onClick={handleCardClick}
+      className={`group relative glass-panel border border-white/10 p-3 rounded-2xl flex flex-col cursor-pointer transition-[background-color,border-color,transform] duration-200 bg-white/[0.04] hover:bg-white/[0.09] hover:-translate-y-1 ${
         isCurrent ? 'border-white/40 ring-1 ring-white/30' : ''
       }`}
     >
@@ -52,19 +123,19 @@ export const TrackCard = ({ track, queue = [] }) => {
           src={track.artworkUrl}
           trackId={track.id}
           alt={track.title}
-          className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105"
+          className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
           loading="lazy"
           iconSize={32}
           showBrand
         />
 
         {/* Play Button Overlay */}
-        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity duration-300 flex items-center justify-center">
+        <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity duration-200 flex items-center justify-center">
           <button
             onClick={handlePlayClick}
-            className="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center shadow-2xl transform scale-90 group-hover:scale-100 hover:scale-105 transition-all"
+            className="w-12 h-12 rounded-full bg-white text-black flex items-center justify-center shadow-xl transform scale-90 group-hover:scale-100 hover:scale-105 transition-transform"
           >
-            {isCurrent && isPlaying ? <Pause size={22} fill="black" /> : <Play size={22} fill="black" className="ml-1" />}
+            {isCurrentPlaying ? <Pause size={22} fill="black" /> : <Play size={22} fill="black" className="ml-1" />}
           </button>
         </div>
 
@@ -72,7 +143,7 @@ export const TrackCard = ({ track, queue = [] }) => {
         <button
           onClick={handleAddToQueueClick}
           title="Add to Queue"
-          className="absolute top-2 left-2 p-1.5 rounded-full bg-black/60 backdrop-blur-md text-white/80 hover:text-blue-400 transition-all opacity-0 group-hover:opacity-100 shadow-md"
+          className="absolute top-2 left-2 p-1.5 rounded-full bg-black/70 text-white/80 hover:text-blue-400 transition-opacity opacity-0 group-hover:opacity-100"
         >
           {addedQueue ? <Check size={14} className="text-emerald-400" /> : <ListPlus size={14} />}
         </button>
@@ -80,13 +151,12 @@ export const TrackCard = ({ track, queue = [] }) => {
         {/* Favorite Heart Badge (Top Right) */}
         <button
           onClick={handleLikeClick}
-          title={liked ? "Remove from Favorites" : "Add to Favorites"}
-          className="absolute top-2 right-2 p-1.5 rounded-full bg-black/60 backdrop-blur-md text-white/80 hover:text-pink-500 transition-all opacity-0 group-hover:opacity-100 shadow-md"
+          title={liked ? 'Remove from Favorites' : 'Add to Favorites'}
+          className="absolute top-2 right-2 p-1.5 rounded-full bg-black/70 text-white/80 hover:text-pink-500 transition-opacity opacity-0 group-hover:opacity-100"
         >
           <Heart size={14} fill={liked ? '#ec4899' : 'none'} color={liked ? '#ec4899' : 'currentColor'} />
         </button>
       </div>
-
 
       {/* Track Metadata */}
       <div className="flex flex-col min-w-0">
@@ -99,4 +169,6 @@ export const TrackCard = ({ track, queue = [] }) => {
       </div>
     </div>
   );
-};
+});
+
+TrackCard.displayName = 'TrackCard';

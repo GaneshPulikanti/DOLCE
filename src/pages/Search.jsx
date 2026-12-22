@@ -14,7 +14,11 @@ const EMPTY_RESULTS = { topResult: null, songs: [], albums: [], playlists: [], a
 
 export const Search = () => {
   const { searchQuery, setSearchQuery, filterCategory, setFilterCategory } = useSearchStore();
-  const { playTrack, addToQueue, togglePlayPause, currentTrack, isPlaying } = usePlayerStore();
+  const playTrack = usePlayerStore((s) => s.playTrack);
+  const addToQueue = usePlayerStore((s) => s.addToQueue);
+  const togglePlayPause = usePlayerStore((s) => s.togglePlayPause);
+  const currentTrack = usePlayerStore((s) => s.currentTrack);
+  const isPlaying = usePlayerStore((s) => s.isPlaying);
   const [catalogResults, setCatalogResults] = useState(EMPTY_RESULTS);
   const [loading, setLoading] = useState(false);
   const [selectedCollection, setSelectedCollection] = useState(null);

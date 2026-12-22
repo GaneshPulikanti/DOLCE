@@ -15,7 +15,7 @@ export const Library = () => {
   const history = useLiveQuery(() => db.history.orderBy('id').reverse().limit(30).toArray()) || [];
   const playlists = useLiveQuery(() => db.playlists.toArray()) || [];
 
-  const { playTrack } = usePlayerStore();
+  const playTrack = usePlayerStore((s) => s.playTrack);
 
   const selectedPlaylist = playlists.find(p => p.id === selectedPlaylistId);
 
